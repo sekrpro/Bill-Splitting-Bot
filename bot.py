@@ -52,6 +52,12 @@ def init_db():
             user_id TEXT NOT NULL,
             PRIMARY KEY (expense_id, user_id)
         );
+        CREATE TABLE IF NOT EXISTS expense_shares (
+            expense_id INTEGER NOT NULL REFERENCES expenses(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL,
+            amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+            PRIMARY KEY (expense_id, user_id)
+        );
         CREATE INDEX IF NOT EXISTS idx_expenses_guild_month
             ON expenses(guild_id, month);
         """)
@@ -94,6 +100,32 @@ def get_expenses(guild_id, month):
         return result
 
 
+def get_expense_shares(expense_id, participant_ids, total_cents):
+    """Return exact shares. Old records without saved shares remain equally split."""
+    with connect() as db:
+        rows = db.execute(
+            "SELECT user_id, amount_cents FROM expense_shares WHERE expense_id=?",
+            (expense_id,)
+        ).fetchall()
+    if rows:
+        return {row["user_id"]: row["amount_cents"] for row in rows}
+    if not participant_ids:
+        return {}
+    base, remainder = divmod(total_cents, len(participant_ids))
+    return {
+        uid: base + (1 if index < remainder else 0)
+        for index, uid in enumerate(sorted(participant_ids))
+    }
+
+
+def format_share_lines(guild_id, expense_id, participant_ids, total_cents):
+    shares = get_expense_shares(expense_id, participant_ids, total_cents)
+    return "、".join(
+        f"{display_name(guild_id, uid)} {money(shares[uid])}"
+        for uid in sorted(shares, key=lambda x: display_name(guild_id, x).casefold())
+    )
+
+
 def display_name(guild_id, user_id):
     member = get_member(guild_id, user_id)
     return member["display_name"] if member else f"已退出成員({user_id[-4:]})"
@@ -124,10 +156,8 @@ def calculate(guild_id, month):
             paid[payer] += amount
         if not participant_ids:
             continue
-        base, remainder = divmod(amount, len(participant_ids))
-        # 將無法平均分配的零頭依 Discord ID 排序分配，確保每一分錢都有歸屬。
-        for index, uid in enumerate(sorted(participant_ids)):
-            share = base + (1 if index < remainder else 0)
+        shares = get_expense_shares(expense["id"], participant_ids, amount)
+        for uid, share in shares.items():
             if uid in balances:
                 balances[uid] -= share
         if payer in balances:
@@ -159,7 +189,7 @@ def calculate(guild_id, month):
 
 def make_embed(title, description=None, color=discord.Color.blurple()):
     embed = discord.Embed(title=title, description=description, color=color)
-    embed.set_footer(text="宿舍分帳霸王榜 · 金額以新台幣計")
+    embed.set_footer(text="宿舍分帳達人 · 金額以新台幣計")
     return embed
 
 
@@ -234,15 +264,108 @@ async def rename(interaction: discord.Interaction, name: str):
     await interaction.response.send_message(f"你的帳本名稱已更新為 **{discord.utils.escape_markdown(name)}**。")
 
 
-@bot.tree.command(name="expense", description="新增一筆代墊紀錄；付款人是指令使用者")
+class CustomSplitModal(discord.ui.Modal, title="輸入每位成員的分攤金額"):
+    shares_text = discord.ui.TextInput(
+        label="每行一位，格式：帳本名稱=金額",
+        placeholder="例如：\n小戴=400\n室友A=300\n室友B=300",
+        style=discord.TextStyle.paragraph,
+        max_length=4000,
+        required=True
+    )
+
+    def __init__(self, guild_id, payer_id, item, total_cents, participant_ids, month):
+        super().__init__()
+        self.guild_id = guild_id
+        self.payer_id = payer_id
+        self.item = item
+        self.total_cents = total_cents
+        self.participant_ids = participant_ids
+        self.month = month
+
+    async def on_submit(self, interaction: discord.Interaction):
+        members = get_members(self.guild_id)
+        selected = {str(m["user_id"]): m["display_name"] for m in members
+                    if str(m["user_id"]) in self.participant_ids}
+        name_to_ids = {}
+        for uid, name in selected.items():
+            name_to_ids.setdefault(name.casefold(), []).append(uid)
+
+        parsed = {}
+        errors = []
+        for line_no, raw_line in enumerate(str(self.shares_text.value).splitlines(), start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            if "=" not in line:
+                errors.append(f"第 {line_no} 行格式錯誤，請使用 名稱=金額")
+                continue
+            name, amount_text = [part.strip() for part in line.split("=", 1)]
+            matches = name_to_ids.get(name.casefold(), [])
+            if len(matches) != 1:
+                errors.append(f"找不到唯一的分攤成員：{name}")
+                continue
+            uid = matches[0]
+            if uid in parsed:
+                errors.append(f"{name} 重複輸入了")
+                continue
+            cents = parse_amount(amount_text)
+            if cents is None:
+                errors.append(f"{name} 的金額無效，請輸入大於 0 的金額")
+                continue
+            parsed[uid] = cents
+
+        missing = [selected[uid] for uid in self.participant_ids if uid not in parsed and uid in selected]
+        extra_total = sum(parsed.values())
+        if missing:
+            errors.append("尚未輸入：" + "、".join(missing))
+        if set(parsed) != set(self.participant_ids):
+            if not missing and not errors:
+                errors.append("輸入的成員必須與指令中 @提及 的分攤成員完全相同")
+        if extra_total != self.total_cents:
+            errors.append(f"分攤總額目前為 {money(extra_total)}，必須剛好等於 {money(self.total_cents)}")
+        if errors:
+            return await interaction.response.send_message("❌ 自訂分攤未成立：\n" + "\n".join(errors), ephemeral=True)
+
+        with connect() as db:
+            cur = db.execute(
+                "INSERT INTO expenses(guild_id, month, payer_id, item, amount_cents, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (self.guild_id, self.month, self.payer_id, self.item, self.total_cents, datetime.now(TZ).isoformat())
+            )
+            expense_id = cur.lastrowid
+            db.executemany(
+                "INSERT INTO participants(expense_id, user_id) VALUES (?, ?)",
+                [(expense_id, uid) for uid in self.participant_ids]
+            )
+            db.executemany(
+                "INSERT INTO expense_shares(expense_id, user_id, amount_cents) VALUES (?, ?, ?)",
+                [(expense_id, uid, cents) for uid, cents in parsed.items()]
+            )
+
+        details = "\n".join(
+            f"• {discord.utils.escape_markdown(selected[uid])}：{money(parsed[uid])}"
+            for uid in sorted(parsed, key=lambda x: selected[x].casefold())
+        )
+        await interaction.response.send_message(
+            f"🧾 已記入 **{self.month}** 帳本（自訂分攤）！\n"
+            f"付款人：<@{self.payer_id}>\n項目：**{discord.utils.escape_markdown(self.item)}**\n"
+            f"總金額：**{money(self.total_cents)}**\n{details}\n紀錄編號：`#{expense_id}`"
+        )
+
+
+@bot.tree.command(name="expense", description="新增代墊紀錄，可選平均或自訂分攤")
 @app_commands.describe(
     item="消費項目，例如：水電費、冷氣卡",
-    amount="金額（新台幣，可輸入小數）",
-    participants="分攤成員，請用 @提及 方式列出一人或多人"
+    amount="總金額（新台幣，可輸入小數）",
+    participants="分攤成員，請用 @提及 方式列出一人或多人",
+    split_mode="選擇平均分攤或自訂每個人的金額"
 )
-async def expense(interaction: discord.Interaction, item: str, amount: str, participants: str):
+@app_commands.choices(split_mode=[
+    app_commands.Choice(name="平均分攤", value="average"),
+    app_commands.Choice(name="自訂分攤", value="custom")
+])
+async def expense(interaction: discord.Interaction, item: str, amount: str, participants: str, split_mode: str = "average"):
     if not guild_only(interaction):
-        return await interaction.response.send_message("請在伺服器內使用。", ephemeral=True)
+        return await interaction.response.send_message("請在 Discord 伺服器內使用。", ephemeral=True)
     guild_id, payer_id = str(interaction.guild_id), str(interaction.user.id)
     if not get_member(guild_id, payer_id):
         return await interaction.response.send_message("請先使用 `/join` 加入帳本。", ephemeral=True)
@@ -263,6 +386,11 @@ async def expense(interaction: discord.Interaction, item: str, amount: str, part
         return await interaction.response.send_message("以下成員尚未加入帳本，請先讓他們使用 `/join`： " + ", ".join(f"<@{u}>" for u in missing), ephemeral=True)
 
     month = current_month()
+    if split_mode == "custom":
+        return await interaction.response.send_modal(
+            CustomSplitModal(guild_id, payer_id, item, cents, ids, month)
+        )
+
     with connect() as db:
         cur = db.execute(
             "INSERT INTO expenses(guild_id, month, payer_id, item, amount_cents, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -275,10 +403,10 @@ async def expense(interaction: discord.Interaction, item: str, amount: str, part
         )
     names = "、".join(display_name(guild_id, uid) for uid in ids)
     await interaction.response.send_message(
-        f"🧾 已記入 **{month}** 帳本！\n"
+        f"🧾 已記入 **{month}** 帳本（平均分攤）！\n"
         f"付款人：{interaction.user.mention}\n項目：**{discord.utils.escape_markdown(item)}**\n"
         f"金額：**{money(cents)}**\n分攤成員：{discord.utils.escape_markdown(names)}\n"
-        f"紀錄編號：`#{expense_id}`"
+        f"每人約：**{money(cents // len(ids))}**（若有零頭會自動分配）\n紀錄編號：`#{expense_id}`"
     )
 
 
@@ -345,8 +473,13 @@ async def history(interaction: discord.Interaction, month: str = None):
     lines = []
     for row, ids in expenses[:15]:
         payer = display_name(guild_id, row["payer_id"])
-        names = "、".join(display_name(guild_id, uid) for uid in ids)
-        lines.append(f"`#{row['id']}` **{discord.utils.escape_markdown(row['item'])}** — {money(row['amount_cents'])}\n付款：{discord.utils.escape_markdown(payer)}｜分攤：{discord.utils.escape_markdown(names)}")
+        shares = format_share_lines(guild_id, row["id"], ids, row["amount_cents"])
+        with connect() as db:
+            custom = db.execute(
+                "SELECT 1 FROM expense_shares WHERE expense_id=? LIMIT 1", (row["id"],)
+            ).fetchone() is not None
+        mode = "自訂分攤" if custom else "平均分攤"
+        lines.append(f"`#{row['id']}` **{discord.utils.escape_markdown(row['item'])}** — {money(row['amount_cents'])}（{mode}）\n付款：{discord.utils.escape_markdown(payer)}｜分攤金額：{discord.utils.escape_markdown(shares)}")
     embed = make_embed(f"📋 {month} 代墊明細", "\n\n".join(lines))
     if len(expenses) > 15:
         embed.set_footer(text=f"僅顯示最近 15 筆，共 {len(expenses)} 筆")
