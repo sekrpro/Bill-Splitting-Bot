@@ -193,10 +193,17 @@ def make_embed(title, description=None, color=discord.Color.blurple()):
     return embed
 
 
+TEST_GUILD_ID = 1543619648824672296
+
 class DormSplitBot(commands.Bot):
     async def setup_hook(self):
         init_db()
-        await self.tree.sync()
+
+        guild = discord.Object(id=TEST_GUILD_ID)
+        self.tree.copy_global_to(guild=guild)
+
+        synced = await self.tree.sync(guild=guild)
+        print(f"已同步 {len(synced)} 個伺服器指令")
 
 
 intents = discord.Intents.default()
